@@ -10,7 +10,7 @@ import numpy as np
 
 
 class Experiment:
-    
+        
     @staticmethod
     def run_experiment(
         experiments:dict,
@@ -20,10 +20,11 @@ class Experiment:
         override_verbose=False,
         override_device=False,
         monitors=[],
-        train_before_pseudo=False,
-        pseudorun=False,
+        use_trained=False,
+        pseudoruns=False,
         pseudo_mode='test',
-        pseudo_string=''
+        pseudo_string='',
+        run_fully_mubrain=False
     ):
         build_params, experiment_params = BuildParams.load_experiment(
             experiments=experiments,
@@ -47,6 +48,8 @@ class Experiment:
         
         test_accs = np.zeros(test_score_shape)
         test_losses = np.zeros(test_score_shape)
+        test_accs_mubrain = np.zeros(test_score_shape)
+        test_losses_mubrain = np.zeros(test_score_shape)
         
         # prepare model units
         model_units = np.vectorize(
@@ -59,13 +62,13 @@ class Experiment:
         
         n_units = np.prod(model_units.shape)
         
-        if pseudorun:
+        if pseudoruns:
             for unit_id, unit_idx in enumerate(np.ndindex(model_units.shape)):
                 model_unit:ModelUnit = model_units[unit_idx]
                 model_unit.pseudo_run(
                     experiment_params=experiment_params,
-                    n_passes = pseudorun,
-                    train_before_pseudo=train_before_pseudo,
+                    n_passes = pseudoruns,
+                    use_trained=use_trained,
                     pseudo_mode=pseudo_mode,
                     pseudo_string=pseudo_string
                 )
@@ -84,6 +87,11 @@ class Experiment:
                         print(f'(ep {epoch+1}) {str(F_test).rjust(6)}: {test_acc:.3f} ({f_te+1}/{test_score_shape[2]})')
                         test_accs[f_tr, par, f_te, epoch, trial] = test_acc
                         test_losses[f_tr, par, f_te, epoch, trial] = test_loss
+                        
+                        if run_fully_mubrain:
+                            mu_acc, mu_loss = model_units[f_tr, par, trial].get_mubrain_sim_scores(F_test, epoch)
+                            test_accs_mubrain[f_tr, par, f_te, epoch, trial] = mu_acc
+                            test_losses_mubrain[f_tr, par, f_te, epoch, trial] = mu_loss
                     
                     print(f'-')
                     tr_acc = model_units[f_tr, par, trial].get_train_acc(epoch)
@@ -94,6 +102,8 @@ class Experiment:
                         train_losses = np.zeros((*train_score_shape, len(tr_loss)), dtype=np.ndarray)
                     train_accs[f_tr, par, epoch, trial,:] = tr_acc 
                     train_losses[f_tr, par, epoch, trial,:] = tr_loss
+                    
+                
             
             experiment_params.save_parameter_json()
             

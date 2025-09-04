@@ -12,12 +12,32 @@ import numpy as np
 
 import matplotlib.animation as animation
 
+class ClipFrameValues:
+    def __init__(self, max_spikes_per_bin):
+        self.max_spikes = max_spikes_per_bin
+
+    def __call__(self, frames):
+        return np.clip(frames, 0, self.max_spikes)
+    
+class PadFramesToFixedLength:
+    def __init__(self, num_frames):
+        self.num_frames = num_frames
+
+    def __call__(self, frames):
+        current_frames = frames.shape[0]
+        if current_frames < self.num_frames:
+            pad_shape = (self.num_frames - current_frames, *frames.shape[1:])
+            padding = np.zeros(pad_shape, dtype=frames.dtype)
+            return np.concatenate([frames, padding], axis=0)
+        return frames
+    
 class N_MNIST(AsyncDataSet):
     def load_data(
             build_params: BuildParams,
             train: bool=False,
             test: bool=False
         ):
+        max_spikes_per_bin =  build_params.max_spikes_per_bin
         input_shape = build_params.input_shape
         timestep_size=build_params.timestep_size
         project_path=build_params.project_path
@@ -26,6 +46,7 @@ class N_MNIST(AsyncDataSet):
             return N_MNIST.resample_data(
                 input_shape=input_shape,
                 timestep_size=timestep_size,
+                max_spikes_per_bin = max_spikes_per_bin,
                 project_path=project_path,
                 train=train,
                 test=test,
@@ -36,6 +57,7 @@ class N_MNIST(AsyncDataSet):
     def resample_data(
         input_shape, 
         timestep_size, 
+        max_spikes_per_bin,
         project_path: MyPath, 
         train: bool,
         test: bool,
@@ -50,6 +72,7 @@ class N_MNIST(AsyncDataSet):
         transform = transforms.Compose([
             transforms.Downsample(sensor_size=data_size_orig, target_size=data_size_downsampled[:-1]),
             transforms.ToFrame(sensor_size=data_size_downsampled, time_window=timestep_size),
+            ClipFrameValues(max_spikes_per_bin=max_spikes_per_bin) 
         ])
         train_dataset = tonic.datasets.NMNIST(
             save_to=data_path, 

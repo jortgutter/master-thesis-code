@@ -13,7 +13,8 @@ class DiscreteAsyncLayer(AsyncLayer):
         from_input_indices: List[int], 
         to_neuron_indices: List[int], 
         n_neurons: int, 
-        reshape_input_to: Union[Tuple[int, ...], None] = None
+        reshape_input_to: Union[Tuple[int, ...], None] = None,
+        return_membrane: bool = False
     ):
         super().__init__(
             module=module,
@@ -22,6 +23,7 @@ class DiscreteAsyncLayer(AsyncLayer):
             n_neurons=n_neurons,
             reshape_input_to=reshape_input_to
         )
+        self.return_membrane = return_membrane
 
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
@@ -35,10 +37,8 @@ class DiscreteAsyncLayer(AsyncLayer):
         if self.reshape_input_to is not None:
             inputs = inputs.view(batch_size, *self.reshape_input_to)
             
-            
-        # TODO:  pseudo_quantize weights here
-            
         outputs[:, self.to_neuron_indices] = self.module(inputs).view(batch_size, len(self.to_neuron_indices))
+
         return outputs, output_counts
     
 
@@ -111,7 +111,7 @@ class DiscreteMixedArchitecture(MixedArchitecture):
         )
 
     def forward(self, s: torch.Tensor, is_input: bool, is_input_and_neurons_combined: bool) -> Tuple[torch.Tensor, torch.Tensor]:
-        if is_input_and_neurons_combined:
-            raise RuntimeError("is_input_and_neurons_combined is not supported by this architecture. Input must be prioritized.")
+        #if is_input_and_neurons_combined:
+        #    raise RuntimeError("is_input_and_neurons_combined is not supported by this architecture. Input must be prioritized.")
         return self.async_network(s, is_input)
     

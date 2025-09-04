@@ -199,6 +199,7 @@ class BuildParams(Params):
     # data parameters
     dataset:str = hashtag()
     batchsize:int = hashtag()
+    max_spikes_per_bin:int = hashtag()
     # training parameters
     backprop_threshold: float = hashtag()
     surrogate_alpha: float = hashtag()
@@ -215,6 +216,7 @@ class BuildParams(Params):
     device: str
     project_path: MyPath
     model_path: MyPath
+    no_spike_on_outlayer: bool = hashtag()
     
 
     @staticmethod

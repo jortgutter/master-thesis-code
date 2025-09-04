@@ -4,6 +4,7 @@ import torch
 import tonic
 import pickle
 import numpy as np
+import brevitas.nn as qnn
 from pathlib import Path
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
@@ -67,13 +68,26 @@ class SimplifiedTorch(nn.Module):
 
 
 class ModelBuilder:
+    
+    
+    
+    @staticmethod
+    def build_mubrain_simulation(
+        build_params,
+        model_dict
+    ):
+        pass
+        
+        
+    
     @staticmethod
     def build_model(
             build_params: BuildParams,
             model_dict=None,
-            F_size=0
+            F_size=0,
         ) -> tuple[AsyncSimulator, int]:
         verbose = build_params.verbose
+        
         
         if verbose:
             print(f'\n=================\nBuilding model...\n=================\n')
@@ -82,7 +96,12 @@ class ModelBuilder:
         assert build_params.scheduler in ['random', 'momentum']
         
         # build required torch modules
-        module_per_layer, shape_per_layer, neurons_per_layer, n_neurons = ModelBuilder.build_linear_modules(build_params)
+        if build_params.neuron_model == 'mubrain':
+            module_per_layer, shape_per_layer, neurons_per_layer, n_neurons = ModelBuilder.build_quant_linear_modules(
+                build_params
+            )
+        else:
+            module_per_layer, shape_per_layer, neurons_per_layer, n_neurons = ModelBuilder.build_linear_modules(build_params)
         
         # build the async network module
         network_module = ModelBuilder.build_async_network_module(
@@ -126,10 +145,52 @@ class ModelBuilder:
             
         return async_simulator, n_neurons
     
+    @staticmethod
+    def build_quant_linear_modules(
+            build_params:BuildParams
+        ):
+        verbose = build_params.verbose
+        
+        linear_module = qnn.QuantLinear
+            
+            #(self.in_shape, self.hidden_shape, bias=False, weight_bit_width=self.num_bits_weight)
+        module_per_layer = []
+        shape_per_layer = [(prod(build_params.input_shape), )]
+        n_layers = len(build_params.layer_shapes)
+        
+        for i in range(n_layers):
+            # build a single layer
+            layer_in = prod(build_params.input_shape) if i == 0 else prod(build_params.layer_shapes[i-1])
+            layer_out = prod(build_params.layer_shapes[i])
+            
+            layer = linear_module(
+                layer_in,
+                layer_out, 
+                bias=False,
+                weight_bit_width=build_params.quantize_weight_bits
+            )
+
+            module_per_layer.append(
+                layer
+            )
+            
+            shape_per_layer.append((layer_out, ))
+            
+        neurons_per_layer = [prod(shape) for shape in shape_per_layer[1:]]
+        n_neurons = sum(neurons_per_layer)
+        if verbose:
+            print('created linear torch modules:')
+            print('neurons_per_layer: ', neurons_per_layer)
+            print('Number of neurons:', n_neurons)
+        return module_per_layer, shape_per_layer, neurons_per_layer, n_neurons
+    
     
     @staticmethod
-    def build_linear_modules(build_params:BuildParams):
+    def build_linear_modules(
+            build_params:BuildParams
+        ):
         verbose = build_params.verbose
+        
 
         linear_module = nn.Linear
         
@@ -175,7 +236,7 @@ class ModelBuilder:
             # build a discrete, quantized, microbrain network
             if verbose:
                 print(f'\n======\nbuilding discrete mubrain network (precision: {build_params.quantize_weight_bits},{build_params.quantize_membrane_bits})\n======\n')
-            
+
             async_network = DiscreteAsyncNetwork.build_sequential(
                 module_per_layer=module_per_layer, 
                 shape_per_layer=shape_per_layer
@@ -238,6 +299,8 @@ class ModelBuilder:
         elif build_params.neuron_model == 'mubrain':
             if verbose:
                 print("Building mubrain state")
+            output_spikes = build_params.loss_fn != 'membrane_rate'
+
             state_module = MubrainIFState(
                 neurons_per_layer,
                 build_params.tau_m,
@@ -245,7 +308,9 @@ class ModelBuilder:
                 spike_grad,
                 build_params.device,
                 refrac_dropout=build_params.refractory_dropout,
-                backprop_threshold=build_params.backprop_threshold
+                backprop_threshold=build_params.backprop_threshold,
+                n_membrane_bits=build_params.quantize_membrane_bits,
+                output_spikes=output_spikes
             )
         else:
             raise Exception(f'Invalid neuron model ({build_params.neuron_model})')

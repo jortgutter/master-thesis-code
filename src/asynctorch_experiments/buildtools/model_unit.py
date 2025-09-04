@@ -2,22 +2,49 @@
 from asynctorch_experiments.buildtools.parameters import BuildParams, VersionedObject
 from asynctorch_experiments.buildtools.better_paths import MyPath
 from asynctorch_experiments.traintools.model_trainer import ModelTrainer
-from asynctorch_experiments.evaluation.monitor import Monitor, TestMonitor, SpikeMonitor, MembraneMonitor
+from asynctorch_experiments.evaluation.monitor import Monitor
 import numpy as np
+from packaging.version import Version
 
 class MetaFile(VersionedObject):
-    meta_file_version='0.1.0'
+    meta_file_version='0.1.1'
     def __init__(self, file_path, epoch):
         super().__init__(version=MetaFile.meta_file_version)
+        
+
         self.file_path = file_path
         self.was_trained=False
         self.train_accs={}
         self.train_losses={}
         self.test_accs={}
         self.test_losses={}
+        self.sim_test_accs={}
+        self.sim_test_losses={}
         self.epoch=epoch
         
+    @staticmethod
+    def load(meta_file_path, epoch):
+                
+        meta_file = meta_file_path.load()
 
+        if meta_file is None:
+            meta_file = MetaFile(meta_file_path, epoch=epoch)
+        elif Version(meta_file.meta_file_version) < MetaFile.meta_file_version:
+            meta_file = MetaFile.convert(meta_file)
+            
+        return meta_file
+        
+    @staticmethod
+    def convert(meta_file):
+        new_meta_file = MetaFile(file_path=meta_file.file_path, epoch=meta_file.epoch)
+        for attr in vars(meta_file):
+            if attr in vars(new_meta_file):
+                setattr(new_meta_file, attr, getattr(meta_file, attr))
+                
+        new_meta_file.meta_file_version = MetaFile.meta_file_version
+        
+        return new_meta_file
+        
     def exists(self):
         return self.file_path.exists()
         
@@ -26,10 +53,10 @@ class MetaFile(VersionedObject):
             file_contents=self
         )
         
-    def check_F_test(self, F_test):
+    def check_F_test(self, F_test) -> bool:
         return F_test in self.test_accs
     
-    def check_trained(self):
+    def check_trained(self) -> bool:
         return self.epoch in self.train_accs
         
     def get_test_acc(self, F_test) -> float:
@@ -38,6 +65,14 @@ class MetaFile(VersionedObject):
     
     def get_test_loss(self, F_test) -> float:
         loss = self.test_losses[F_test]
+        return loss
+    
+    def get_sim_test_acc(self, F_test) -> float:
+        acc = self.sim_test_accs[F_test]
+        return acc
+    
+    def get_sim_test_loss(self, F_test) -> float:
+        loss = self.sim_test_losses[F_test]
         return loss
     
     def get_train_acc(self, epoch) -> np.ndarray:
@@ -56,8 +91,10 @@ class MetaFile(VersionedObject):
         self.train_losses.update(train_losses)
     
     def reset_test_scores(self):
-        self.test_accs={}
-        self.test_losses={}
+        self.test_accs = {}
+        self.test_losses = {}
+        self.sim_test_accs = {}
+        self.sim_test_losses = {}
     
     def add_train_scores(self, train_accs, train_losses):
         self.train_accs[self.epoch]=train_accs
@@ -69,6 +106,11 @@ class MetaFile(VersionedObject):
     def add_test_scores(self, F_test, test_acc, test_loss):
         self.test_accs[F_test] = test_acc
         self.test_losses[F_test] = test_loss
+        self.save()
+        
+    def add_sim_test_scores(self, F_test, test_acc, test_loss):
+        self.sim_test_accs[F_test] = test_acc
+        self.sim_test_losses[F_test] = test_loss
         self.save()
         
     def check_train_scores(self):
@@ -113,6 +155,19 @@ class ModelUnit:
         self.previous_epoch_build_params=None
         self.previous_model_unit = None
     
+    def is_mubrain(self):
+        return self.build_params.neuron_model == 'mubrain'
+    
+    def get_mubrain_sim_scores(self, F_test, epoch):
+        assert 0 <= epoch <= self.build_params.epoch
+        
+        self.ensure_sim_scores(F_test)
+        
+        
+    def ensure_sim_scores(self, F_test):
+        self.ensure_test_score(F_test)
+        
+        
         
         
     @staticmethod
@@ -237,23 +292,33 @@ class ModelUnit:
             test_acc=test_acc,
             test_loss=test_loss
         )
+        
+    def sim_test(self, F_test):
+        test_acc, test_loss = ModelTrainer.sim_test_unit(
+            build_params=self.build_params,
+            F_test = F_test
+        )
+        self.meta_file.add_sim_test_scores(
+            F_test=F_test,
+            test_acc=test_acc,
+            test_loss=test_loss
+        )
+        
 
     def pseudo_run(
         self, 
         experiment_params, 
         n_passes=1, 
-        train_before_pseudo=False,
+        use_trained=False,
         pseudo_mode='test',
         pseudo_string=''
     ):
-        if train_before_pseudo:
-            self.ensure_train_scores()
         ModelTrainer.pseudo_run(
             build_params=self.build_params,
             experiment_params=experiment_params,
             monitors = self.monitors,
             n_passes=n_passes,
-            use_trained_model=train_before_pseudo,
+            use_trained=use_trained,
             pseudo_mode=pseudo_mode,
             pseudo_string=pseudo_string
         )
