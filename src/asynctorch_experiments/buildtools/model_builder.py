@@ -299,7 +299,7 @@ class ModelBuilder:
         elif build_params.neuron_model == 'mubrain':
             if verbose:
                 print("Building mubrain state")
-            output_spikes = build_params.loss_fn != 'membrane_rate'
+            output_spikes = True #build_params.loss_fn != 'membrane_rate'
 
             state_module = MubrainIFState(
                 neurons_per_layer,

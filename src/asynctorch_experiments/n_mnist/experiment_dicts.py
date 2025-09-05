@@ -8,6 +8,7 @@ EXPERIMENTS = {
             'timestep_size': 20000,
             'scheduler': 'random',
             'loss_fn': 'rate',
+            'acc_fns': ['spike'],
             'F_train': '128',
             'Fs_test': ['128'],
             'max_post_output_steps': 0,
@@ -256,7 +257,8 @@ EXPERIMENTS = {
             'quantize_weight_bits':4,
             'timestep_size': 50000,
             'prioritize_input': True,
-            'max_post_output_steps': 10
+            'max_post_output_steps': 10,
+            'acc_fns': ['membrane, spike']
         },
         'overhead': {
             'param_name': 'loss_fn',

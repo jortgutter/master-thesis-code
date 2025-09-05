@@ -10,6 +10,7 @@ from torch import Tensor
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 import snntorch.functional as SF
+import contextlib
 from asynctorch.simulator.async_simulator import AsyncSimulator
 from asynctorch_experiments.evaluation.monitor import Monitor, SpikeMonitor
 from asynctorch_experiments.buildtools.microbrain.mubrain_state import MubrainIFState
@@ -28,15 +29,12 @@ class ModelTrainer:
         use_membrane:bool = False,
     ):
         # get output spikes
+        accum_mem = None
         spk_out = async_simulator(input, dt=build_params.timestep_size)[:, n_neurons-build_params.n_outputs:]
         if use_membrane:
-            assert build_params.neuron_model == 'mubrain'
-            neuron_state: MubrainIFState = async_simulator.neuron_state
-            membrane_out = neuron_state.membrane_potentials
+            accum_mem = async_simulator.neuron_state.get_accumulative_state()[:, n_neurons - build_params.n_outputs:]
             
-            return spk_out, membrane_out[:, n_neurons-build_params.n_outputs:]
-        else:
-            return spk_out, None
+        return spk_out, accum_mem
         
         
     @staticmethod
@@ -44,17 +42,18 @@ class ModelTrainer:
             data,
             y_true,
             async_simulator:AsyncSimulator,
-            mem_loss_fn,
             spk_loss_fn,
-            acc_fn,
+            mem_loss_fn,
+            spk_acc_fn,
+            mem_acc_fn,
             build_params:BuildParams,
             n_neurons:int,
             device,
         ):
         
-        use_membrane = build_params.loss_fn == 'membrane_rate'
-        gamma=0.95
-
+        use_membrane_Loss = build_params.loss_fn == 'membrane_rate'
+        use_spike_loss = build_params.loss_fn == 'rate'
+        
         data = data.to(device)
         y_true = y_true.to(device)
         async_simulator.reset_state() # Reset the state of the simulator (including the state of the neurons)
@@ -62,83 +61,125 @@ class ModelTrainer:
         # Forward pass
         spks = []
         mems = []
-        delta_mems = []
-        
-        total_mem_loss = 0
+        valid_mems = True
         
         T = data.shape[0]
+        
         for t in range(T):
-            discount = 1#gamma ** t
             ts_data = data[t].view(data[t].shape[0], -1)
-            spk_out, mem_out = ModelTrainer.get_simulator_output(
+            spk_out, accum_mem_out = ModelTrainer.get_simulator_output(
                 input=ts_data,
                 build_params=build_params,
                 n_neurons=n_neurons,
                 async_simulator=async_simulator,
-                use_membrane=use_membrane
+                use_membrane=use_membrane_Loss
             )
-            #print('mem out: ',mem_out)
             # save outspikes
             spks.append(spk_out.clone()) 
+            
             # calculate membrane loss
-            if use_membrane:
-                
-                mems.append(mem_out.clone())
-                
-                # if t > 0:
-                #     delta_mem = ( mems[-1]  - (mems[-2]) + spks[-2]) / 2
-                    
-                #     # print('mem out:', mems[-1][0].detach().cpu().numpy())
-                #     # print('has spiked last it:', spks[-2][0].detach().cpu().numpy())
-                #     # print('delta mem:', delta_mem[0].detach().cpu().numpy())
-                    
-                    
-                # else:
-                delta_mem = mem_out
-                delta_mems.append(delta_mem.clone())
-                total_mem_loss += discount * mem_loss_fn(delta_mem, y_true)
-                
-                
-            
-        if use_membrane:
-            delta_mems_pred = torch.stack(delta_mems)
-           
-            
-            # plt.hist(delta_mems_pred.detach().cpu().numpy().flatten())
-            # plt.title('membrane hist')
-            # plt.show()
-            # # for i in range(10):
-            # #     plt.plot(spk_out.detach().cpu().numpy()[0,i,:])
-            # # plt.title('spikes over time')
-            # # plt.show()
-            # for i in range(10):
-            #     plt.plot(delta_mems_pred.detach().cpu().numpy()[0,i,:])
-            # plt.title('membrane over time')
-            # plt.show()
-        # normalize membrane loss
-        if use_membrane:
-            mems_pred = torch.stack(mems)
-            
-           
-            mem_loss = mem_loss_fn(mems_pred.sum(dim=0), y_true)
-            #total_mem_loss /= T
-            
-        # get spike loss
-        spks_pred = torch.stack(spks)
-        spk_loss = spk_loss_fn(spks_pred, y_true)
+            if accum_mem_out is None:
+                valid_mems = False
+            else:
+                mems.append(accum_mem_out.clone())
+ 
+        # get losses and accuracies
+
+        loss_mem = None
+        loss_spk = None
         
-        # combine losses
-        if use_membrane:
-            loss = mem_loss # total_mem_loss + 0.1 * spk_loss
-            acc = acc_fn(mems_pred, y_true)
+        acc_mem = None
+        acc_spk = None
+        
+        pred_spk = torch.stack(spks)
+        loss_spk = spk_loss_fn(pred_spk, y_true)
+        acc_spk = spk_acc_fn(pred_spk, y_true)
+        
+        if valid_mems:
+            pred_mem = torch.stack(mems)
+            loss_mem = mem_loss_fn(pred_mem.sum(dim=0), y_true)
+            acc_mem = mem_acc_fn(pred_mem, y_true)
+        
+        return pred_spk, pred_mem, loss_spk, loss_mem, acc_spk, acc_mem, valid_mems
+        
+    @staticmethod
+    def pass_data(
+        async_simulator:AsyncSimulator,
+        optim,
+        dataloader:DataLoader,
+        build_params:BuildParams,
+        n_neurons:int,
+        max_passes:int=1,
+        training=True
+    ):
+        device = build_params.device
+        
+        accs_spk = []
+        accs_mem = []
+        losses_spk = []
+        losses_mem = []
+        batch_sizes = []
+        
+        spk_loss_fn = SF.ce_rate_loss()
+        mem_loss_fn = torch.nn.CrossEntropyLoss()
+        
+        spk_acc_fn = SF.accuracy_rate
+        mem_acc_fn = SF.accuracy_rate
+        
+
+        if training:
+            ctx = contextlib.nullcontext()
         else:
-            loss = spk_loss
-            acc = acc_fn(spks_pred, y_true)
+            ctx = torch.inference_mode()
         
-        #print(loss)
+        if training:
+            async_simulator.train()
+        else:
+            async_simulator.eval()
         
-        return spks_pred, y_true, loss, acc
+        passes = 0
         
+        with ctx:
+            for data, targets in tqdm(dataloader):
+                if passes == max_passes:
+                    break
+                pred_spk, pred_mem, loss_spk, loss_mem, acc_spk, acc_mem, valid_mems = ModelTrainer.forward(
+                    data=data,
+                    y_true=targets,
+                    async_simulator=async_simulator,
+                    mem_loss_fn=mem_loss_fn,
+                    spk_loss_fn=spk_loss_fn,
+                    spk_acc_fn=spk_acc_fn,
+                    mem_acc_fn=mem_acc_fn,
+                    build_params=build_params,
+                    n_neurons=n_neurons,
+                    device=device
+                )
+
+                losses_spk.append(loss_spk.item())
+                accs_spk.append(acc_spk.item())
+                
+                if valid_mems:
+                    losses_mem.append(loss_mem.item())
+                    accs_mem.append(acc_mem.item())
+                
+                
+                # Backward pass
+                if training:
+                    optim.zero_grad()
+                    
+                    if build_params.loss_fn == 'rate':
+                        loss_spk.backward()
+                    elif build_params.loss_fn == 'membrane_rate':
+                        loss_mem.backward()
+                    
+                    optim.step()
+                    
+                    async_simulator._log_monitors()
+                    passes += 1
+                
+
+        return torch.stack(accs_spk), torch.stack(accs_mem), torch.stack(losses_spk), torch.stack(losses_mem), torch.stack(batch_sizes), valid_mems
         
     @staticmethod
     def pseudo_run(
@@ -170,11 +211,6 @@ class ModelTrainer:
             collate_fn=collate_fn
         )
         
-        x0, y0 = train_data[0] if train_mode else test_data[0]
-        microsteps = x0.shape[0]
-
-        
-        
         if use_trained:
             model_dict = build_params.get_model_file().load()
             optim_dict = build_params.get_optim_file().load()
@@ -197,15 +233,8 @@ class ModelTrainer:
                 max_microsteps_per_sample=100,
                 pseudo_string=pseudo_string
             )
+    
         
-
-        mem_loss_fn = torch.nn.CrossEntropyLoss()
-        spk_loss_fn = SF.ce_rate_loss()
-        accuracy_function = SF.accuracy_rate
-        
-        accuracies = []
-        losses = []
-        batch_sizes = []
         if train_mode:
             optim = Adam(
             params=async_simulator.parameters(), 
@@ -221,93 +250,30 @@ class ModelTrainer:
                 for k, v in state.items():
                     if isinstance(v, Tensor):
                         state[k] = v.to(device)
-            
-            
-        loss_fn = SF.ce_rate_loss()
-        accuracy_function = SF.accuracy_rate
         
-        accuracies = []
-        losses = []
+        accs_spk, accs_mem, losses_spk, losses_mem, batch_sizes, valid_mems = ModelTrainer.pass_data(
+            async_simulator=async_simulator,
+            optim=optim,
+            dataloader=dataloader,
+            build_params=build_params,
+            n_neurons=n_neurons,
+            max_passes=n_passes,
+            training=train_mode
+        )
         
-        if train_mode:
-            
-            
-            
-            async_simulator.train()
-            
-            passes = 0
-            
-            for data, targets in tqdm(dataloader):
-                if passes == n_passes:
-                    break
-                y_pred, y_true, loss, acc = ModelTrainer.forward(
-                    data=data,
-                    y_true=targets,
-                    async_simulator=async_simulator,
-                    mem_loss_fn=mem_loss_fn,
-                    spk_loss_fn=spk_loss_fn,
-                    acc_fn=accuracy_function,
-                    build_params=build_params,
-                    n_neurons=n_neurons,
-                    device=device
-                )
-
-                losses.append(loss.item())
-                accuracies.append(acc)
-                
-                # Backward pass
-                
-                optim.zero_grad()
-                loss.backward()
-                optim.step()
-                
-                async_simulator._log_monitors()
-                passes += 1
-                
-            
-            
-        else:
-            async_simulator.eval()
+        mean_acc_spk = sum([a*b for a, b in zip(accs_spk, batch_sizes)]) / sum(batch_sizes)
+        mean_loss_spk = sum([a*b for a, b in zip(losses_spk, batch_sizes)]) / sum(batch_sizes)
+        print(f'spk - \tacc: {mean_acc_spk:.3f}, loss: {mean_loss_spk:.3f}')
         
-            passes = 0
-            
-            with torch.inference_mode():
-                for data, targets in tqdm(dataloader):
-                    if passes == n_passes:
-                        break
-                    
-                    y_pred, y_true, loss, acc = ModelTrainer.forward(
-                        data=data,
-                        y_true=targets,
-                        async_simulator=async_simulator,
-                        mem_loss_fn=mem_loss_fn,
-                        spk_loss_fn=spk_loss_fn,
-                        acc_fn=accuracy_function,
-                        build_params=build_params,
-                        n_neurons=n_neurons,
-                        device=device
-                    )
+        
+        if valid_mems:
+            mean_acc_mem = sum([a*b for a, b in zip(accs_mem, batch_sizes)]) / sum(batch_sizes)
+            mean_loss_mem = sum([a*b for a, b in zip(losses_mem, batch_sizes)]) / sum(batch_sizes)
+            print(f'mem - \tacc: {mean_acc_mem:.3f}, loss: {mean_loss_mem:.3f}')
 
-                    losses.append(loss.item())
-                    accuracies.append(acc)
-                    
-                    batch_sizes.append(data.shape[0])
-                    
-                    
-                    async_simulator._log_monitors()
-                    passes += 1
-
-            test_acc = sum([a*b for a, b in zip(accuracies, batch_sizes)]) / sum(batch_sizes)
-            test_loss = sum([a*b for a, b in zip(losses, batch_sizes)]) / sum(batch_sizes)
-            print(f'\tacc: {test_acc:.3f}, loss: {test_loss:.3f}')
         # plot
         async_simulator._plot_monitors()
         
-            
-        
-
-    
-    
     @staticmethod
     def train_unit(
         previous_epoch_build_params: BuildParams,
@@ -354,42 +320,21 @@ class ModelTrainer:
                 for k, v in state.items():
                     if isinstance(v, Tensor):
                         state[k] = v.to(device)
-
-        mem_loss_fn = torch.nn.CrossEntropyLoss()
-        spk_loss_fn = SF.ce_rate_loss()
-        accuracy_function = SF.accuracy_rate
         
-        accuracies = []
-        losses = []
-        
-        async_simulator.train()
-        
-        for data, targets in tqdm(train_dataloader):
-
-            y_pred, y_true, loss, acc = ModelTrainer.forward(
-                data=data,
-                y_true=targets,
-                async_simulator=async_simulator,
-                mem_loss_fn=mem_loss_fn,
-                spk_loss_fn=spk_loss_fn,
-                acc_fn=accuracy_function,
-                build_params=build_params,
-                n_neurons=n_neurons,
-                device=device
-            )
-
-            losses.append(loss.item())
-            accuracies.append(acc)
-
-            # Backward pass
-            optim.zero_grad()
-            loss.backward()
-            optim.step()
+        accs_spk, accs_mem, losses_spk, losses_mem, batch_sizes, valid_mems = ModelTrainer.pass_data(
+            async_simulator=async_simulator,
+            optim=optim,
+            dataloader=train_dataloader,
+            build_params=build_params,
+            n_neurons=n_neurons,
+            max_passes=-1,
+            training=True
+        )
             
         build_params.get_model_file().save(async_simulator.state_dict())
         build_params.get_optim_file().save(optim.state_dict())
         
-        return np.array(accuracies), np.array(losses)
+        return accs_spk, accs_mem, losses_spk, losses_mem, valid_mems
     
     @staticmethod
     def test_unit_full_sim(
@@ -398,47 +343,35 @@ class ModelTrainer:
         test_dataloader,
         model_dict
     ) -> tuple[float, float]:
-        device = build_params.device
         
-        mubrain_simulator, n_neurons = ModelBuilder.build_mubrain_simulation(
+        async_simulator, n_neurons = ModelBuilder.build_mubrain_simulation(
             build_params,
             model_dict
         )
         
-        mem_loss_fn = torch.nn.CrossEntropyLoss()
-        spk_loss_fn = SF.ce_rate_loss()
-        accuracy_function = SF.accuracy_rate
+        accs_spk, accs_mem, losses_spk, losses_mem, batch_sizes, valid_mems = ModelTrainer.pass_data(
+            async_simulator=async_simulator,
+            optim=None,
+            dataloader=test_dataloader,
+            build_params=build_params,
+            n_neurons=n_neurons,
+            max_passes=-1,
+            training=False
+        )
         
-        accuracies = []
-        losses = []
-        batch_sizes = []
+        acc_spk = sum([a*b for a, b in zip(accs_spk, batch_sizes)]) / sum(batch_sizes)
+        loss_spk = sum([a*b for a, b in zip(losses_spk, batch_sizes)]) / sum(batch_sizes)
         
-        mubrain_simulator.eval()
+        print(f'spk - \tacc: {acc_spk:.3f}')
         
-        with torch.inference_mode():
-            for data, targets in tqdm(test_dataloader):
-                y_pred, y_true, loss, acc = ModelTrainer.forward(
-                    data=data,
-                    y_true=targets,
-                    async_simulator=mubrain_simulator,
-                    mem_loss_fn=mem_loss_fn,
-                    spk_loss_fn=spk_loss_fn,
-                    acc_fn=accuracy_function,
-                    build_params=build_params,
-                    n_neurons=n_neurons,
-                    device=device
-                )
-
-                losses.append(loss.item())
-                accuracies.append(acc)
-                
-                batch_sizes.append(data.shape[0])
-
-        test_acc = sum([a*b for a, b in zip(accuracies, batch_sizes)]) / sum(batch_sizes)
-        test_loss = sum([a*b for a, b in zip(losses, batch_sizes)]) / sum(batch_sizes)
+        if valid_mems:
+            acc_mem = sum([a*b for a, b in zip(accs_mem, batch_sizes)]) / sum(batch_sizes)
+            loss_mem = sum([a*b for a, b in zip(losses_mem, batch_sizes)]) / sum(batch_sizes)
+            print(f'mem - \tacc: {acc_mem:.3f}')
+        else:
+            acc_mem, loss_mem = None, None
             
-        print(f'\tacc: {test_acc:.3f}')
-        return test_acc, test_loss
+        return acc_spk, acc_mem, loss_spk, loss_mem, valid_mems
     
         
         
@@ -482,36 +415,27 @@ class ModelTrainer:
                 F_size=F_test
             )
             
-            mem_loss_fn = torch.nn.CrossEntropyLoss()
-            spk_loss_fn = SF.ce_rate_loss()
-            accuracy_function = SF.accuracy_rate
-            
-            accuracies = []
-            losses = []
-            batch_sizes = []
-            
-            async_simulator.eval()
-            with torch.inference_mode():
-                for data, targets in tqdm(test_dataloader):
-                    y_pred, y_true, loss, acc = ModelTrainer.forward(
-                        data=data,
-                        y_true=targets,
-                        async_simulator=async_simulator,
-                        mem_loss_fn=mem_loss_fn,
-                        spk_loss_fn=spk_loss_fn,
-                        acc_fn=accuracy_function,
-                        build_params=build_params,
-                        n_neurons=n_neurons,
-                        device=device
-                    )
+            accs_spk, accs_mem, losses_spk, losses_mem, batch_sizes, valid_mems = ModelTrainer.pass_data(
+                async_simulator=async_simulator,
+                optim=None,
+                dataloader=test_dataloader,
+                build_params=build_params,
+                n_neurons=n_neurons,
+                max_passes=-1,
+                training=False
+            )
 
-                    losses.append(loss.item())
-                    accuracies.append(acc)
-                    batch_sizes.append(data.shape[0])
-
-            test_acc = sum([a*b for a, b in zip(accuracies, batch_sizes)]) / sum(batch_sizes)
-            test_loss = sum([a*b for a, b in zip(losses, batch_sizes)]) / sum(batch_sizes)
+            acc_spk = sum([a*b for a, b in zip(accs_spk, batch_sizes)]) / sum(batch_sizes)
+            loss_spk = sum([a*b for a, b in zip(losses_spk, batch_sizes)]) / sum(batch_sizes)
+            
+            print(f'spk - \tacc: {acc_spk:.3f}')
+            
+            if valid_mems:
+                acc_mem = sum([a*b for a, b in zip(accs_mem, batch_sizes)]) / sum(batch_sizes)
+                loss_mem = sum([a*b for a, b in zip(losses_mem, batch_sizes)]) / sum(batch_sizes)
+                print(f'mem - \tacc: {acc_mem:.3f}')
+            else:
+                acc_mem, loss_mem = None, None
                 
-            print(f'\tacc: {test_acc:.3f}')
-            return test_acc, test_loss
+            return acc_spk, acc_mem, loss_spk, loss_mem, valid_mems
         

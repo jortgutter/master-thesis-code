@@ -184,6 +184,7 @@ class BuildParams(Params):
     timestep_size: int = hashtag()
     scheduler: str = hashtag()
     loss_fn: str = hashtag()
+    acc_fns: list[str]
     F_train: int = hashtag()
     Fs_test: list[int]
     max_post_output_steps: int = hashtag()

@@ -440,12 +440,14 @@ class MubrainIFState(LIFState):
         if self.apply_refrac:
             self.is_refrac = torch.zeros_like(self.membrane_potentials, dtype=torch.bool)
         self.pre_spike_membrane_potentials = torch.zeros_like(self.membrane_potentials, dtype=torch.float)
+        self.accumulative_membrane_potentials = torch.zeros_like(self.membrane_potentials, dtype=torch.float)
 
     def _reset_state(self):
         self.membrane_potentials = None
         if self.apply_refrac:
             self.is_refrac = None
         self.pre_spike_membrane_potentials = None
+        self.accumulative_membrane_potentials = None
 
     def _detach_state(self):
         if self.is_init():
@@ -460,9 +462,10 @@ class MubrainIFState(LIFState):
     def get_post_spike_state(self) -> torch.Tensor:
         return self.membrane_potentials
 
+    def get_accumulative_state(self) -> torch.Tensor:
+        return self.accumulative_membrane_potentials
+
     def step_dynamics(self, dt: float):
-        
-        
         
         # >> Reset refractory period, and pre-spike membrane potential
         if self.apply_refrac:
@@ -478,8 +481,10 @@ class MubrainIFState(LIFState):
         
         if self.apply_refrac:
             membrane_potentials = (self.membrane_potentials + I_new) * ~self.is_refrac
+            self.accumulative_membrane_potentials += (I_new * ~self.is_refrac)
         else:
             membrane_potentials = self.membrane_potentials + I_new
+            self.accumulative_membrane_potentials += I_new
 
         # >> Check thresholds and spike
         spk, check_membrane, check_membrane_quant = MubrainIFFunction.apply(
